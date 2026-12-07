@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api.js";
-import { iso, todayIso, parseIso, fmtDateLong, DAY_SHORT, dowOf, addDays, hoursBetween } from "../util.js";
+import { iso, todayIso, parseIso, fmtDate, fmtDateLong, DAY_SHORT, dowOf, addDays, hoursBetween } from "../util.js";
 import ShiftCard from "../components/ShiftCard.jsx";
+import { ChevronLeft, ChevronRight, PlaneIcon, SunIcon } from "../components/Icons.jsx";
+import { SkeletonRows } from "../components/Skeleton.jsx";
 
 function monthGrid(year, month) {
   // returns array of date-strings covering the month, padded to full Mon-Sun weeks
@@ -40,7 +43,7 @@ export default function Calendar({ me, notify }) {
     setLoading(true);
     api(`/calendar?start=${start}&end=${end}`)
       .then(setData)
-      .catch((e) => notify(e.message))
+      .catch((e) => notify(e.message, "error"))
       .finally(() => setLoading(false));
   }, [cells]); // eslint-disable-line
 
@@ -80,11 +83,11 @@ export default function Calendar({ me, notify }) {
   const submitOffer = () => {
     api("/offers", { method: "POST", body: { shiftInstanceId: offerShift.id, note: offerNote } })
       .then(() => {
-        notify("Shift offered for swap — it's now visible in Offers.");
+        notify("Shift offered for swap — it's now visible in Offers.", "success");
         setOfferShift(null);
         setOfferNote("");
       })
-      .catch((e) => notify(e.message));
+      .catch((e) => notify(e.message, "error"));
   };
 
   return (
@@ -104,9 +107,9 @@ export default function Calendar({ me, notify }) {
           </button>
         </header>
         <div className="cal-head">
-          <button className="nav-btn" onClick={() => nav(-1)} aria-label="Previous month">‹</button>
+          <button className="nav-btn" onClick={() => nav(-1)} aria-label="Previous month"><ChevronLeft size={18} /></button>
           <span className="month">{monthName}</span>
-          <button className="nav-btn" onClick={() => nav(1)} aria-label="Next month">›</button>
+          <button className="nav-btn" onClick={() => nav(1)} aria-label="Next month"><ChevronRight size={18} /></button>
         </div>
         <div className="cal-grid">
           {DAY_SHORT.map((d) => (
@@ -160,11 +163,11 @@ export default function Calendar({ me, notify }) {
         </div>
 
         <p className="day-title">{fmtDateLong(selected)}</p>
-        {loading && <p className="empty">Loading…</p>}
+        {loading && <SkeletonRows count={2} />}
         {!loading && away.length > 0 && (
           <div className="card" style={{ padding: "12px 14px" }}>
             <div className="row">
-              <span className="chip away">✈️ Away</span>
+              <span className="chip away"><PlaneIcon size={13} /> Away</span>
               <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--muted)" }}>
                 {away.map((u) => u.staff.name + (u.note ? ` (${u.note})` : "")).join(", ")}
               </span>
@@ -173,8 +176,11 @@ export default function Calendar({ me, notify }) {
         )}
         {!loading && dayShifts.length === 0 && (
           <p className="empty">
-            <span className="big">🌤️</span>
-            No shifts {scope === "mine" ? "for you " : ""}on this day.
+            <span className="big"><SunIcon size={26} /></span>
+            <strong>{scope === "mine" ? "You're not rostered" : "Nobody's rostered"}</strong>
+            {selected === today
+              ? "Nothing scheduled for today."
+              : `Nothing scheduled for ${fmtDate(selected)}.`}
           </p>
         )}
         {dayShifts.map((s) => {
@@ -199,7 +205,7 @@ export default function Calendar({ me, notify }) {
         })}
       </div>
 
-      {offerShift && (
+      {offerShift && createPortal(
         <div className="modal-back" onClick={() => setOfferShift(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="grab" />
@@ -219,7 +225,8 @@ export default function Calendar({ me, notify }) {
               <button className="btn secondary" onClick={() => setOfferShift(null)}>Cancel</button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

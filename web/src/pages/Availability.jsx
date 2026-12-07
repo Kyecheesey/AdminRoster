@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api.js";
 import { DAY_NAMES, DAY_SHORT, fmtDate } from "../util.js";
+import { PlaneIcon, PalmIcon } from "../components/Icons.jsx";
 
 const blankWeek = () =>
   DAY_NAMES.map((_, i) => ({
@@ -32,7 +33,7 @@ export default function Availability({ me, notify }) {
       }
       setWeek(w);
       setDirty(false);
-    }).catch((e) => notify(e.message));
+    }).catch((e) => notify(e.message, "error"));
     api("/unavailability").then((d) => setTimeOff(d.unavailability)).catch(() => {});
   };
 
@@ -54,29 +55,29 @@ export default function Availability({ me, notify }) {
     }));
     api("/availability", { method: "POST", body: { days } })
       .then(() => {
-        notify("Availability saved.");
+        notify("Availability saved.", "success");
         setDirty(false);
       })
-      .catch((e) => notify(e.message))
+      .catch((e) => notify(e.message, "error"))
       .finally(() => setSaving(false));
   };
 
   const addTimeOff = () => {
-    if (!form.start_date || !form.end_date) return notify("Pick start and end dates.");
-    if (form.end_date < form.start_date) return notify("End date is before start date.");
+    if (!form.start_date || !form.end_date) return notify("Pick start and end dates.", "error");
+    if (form.end_date < form.start_date) return notify("End date is before start date.", "error");
     api("/unavailability", { method: "POST", body: form })
       .then(() => {
-        notify("Time off added — the roster will show you as away.");
+        notify(me.isAdmin ? "Time off added." : "Time off requested — awaiting approval.", "success");
         setForm({ start_date: "", end_date: "", note: "" });
         load();
       })
-      .catch((e) => notify(e.message));
+      .catch((e) => notify(e.message, "error"));
   };
 
   const removeTimeOff = (id) => {
     api(`/unavailability?id=${id}`, { method: "DELETE" })
       .then(load)
-      .catch((e) => notify(e.message));
+      .catch((e) => notify(e.message, "error"));
   };
 
   return (
@@ -135,36 +136,54 @@ export default function Availability({ me, notify }) {
       <div className="card">
         <h3>Time off / away</h3>
         {timeOff.length === 0 && (
-          <p className="empty" style={{ padding: "10px 0" }}>
-            <span className="big">🏖️</span>
-            No upcoming time off.
+          <p className="empty" style={{ padding: "10px 0 4px" }}>
+            <span className="big"><PalmIcon size={26} /></span>
+            <strong>No time off booked</strong>
+            Add dates below and {me.isAdmin ? "they'll go straight on the roster." : "your manager will review them."}
           </p>
         )}
         {timeOff.map((u) => (
           <div className="list-row" key={u.id}>
-            <span className="chip away">✈️</span>
+            <span className="chip away only-icon"><PlaneIcon size={13} /></span>
             <div className="grow">
               <strong>{fmtDate(u.start_date)}{u.end_date !== u.start_date ? ` – ${fmtDate(u.end_date)}` : ""}</strong>
+              <span className={`ua-badge ${u.status || "approved"}`}>
+                {u.status === "pending" ? "Pending" : u.status === "denied" ? "Denied" : "Approved"}
+              </span>
               {u.note && <div className="sub">{u.note}</div>}
+              {u.admin_note && <div className="sub manager-note">Manager: {u.admin_note}</div>}
             </div>
             <button className="btn small secondary" onClick={() => removeTimeOff(u.id)}>Remove</button>
           </div>
         ))}
-        <div className="row" style={{ marginTop: 12 }}>
-          <label className="small">From</label>
-          <input type="date" value={form.start_date} onChange={(e) => setForm({ ...form, start_date: e.target.value })} />
-          <label className="small">To</label>
-          <input type="date" value={form.end_date} onChange={(e) => setForm({ ...form, end_date: e.target.value })} />
-        </div>
-        <div className="row">
-          <input
-            type="text"
-            placeholder="Reason (optional)"
-            value={form.note}
-            onChange={(e) => setForm({ ...form, note: e.target.value })}
-            style={{ flex: 1 }}
-          />
-          <button className="btn" onClick={addTimeOff}>Add</button>
+        <div className="timeoff-form">
+          <div>
+            <label htmlFor="to-from">First day</label>
+            <input
+              id="to-from" type="date" value={form.start_date}
+              onChange={(e) => setForm({ ...form, start_date: e.target.value })}
+            />
+          </div>
+          <div>
+            <label htmlFor="to-to">Last day</label>
+            <input
+              id="to-to" type="date" value={form.end_date}
+              onChange={(e) => setForm({ ...form, end_date: e.target.value })}
+            />
+          </div>
+          <div className="full">
+            <label htmlFor="to-note">Reason (optional)</label>
+            <input
+              id="to-note" type="text" placeholder="e.g. family holiday"
+              value={form.note}
+              onChange={(e) => setForm({ ...form, note: e.target.value })}
+            />
+          </div>
+          <div className="full">
+            <button className="btn" onClick={addTimeOff}>
+              {me.isAdmin ? "Add time off" : "Request time off"}
+            </button>
+          </div>
         </div>
       </div>
       </div>
