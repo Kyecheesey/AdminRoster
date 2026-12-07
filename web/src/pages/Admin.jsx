@@ -1,16 +1,46 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api.js";
-import { DAY_NAMES, fmtTime, fmtDate, fmtDateLong, todayIso, addDays, hoursBetween, weekEndingIso, dayMonth } from "../util.js";
+import { DAY_NAMES, fmtTime, fmtDate, fmtDateLong, todayIso, addDays, hoursBetween, weekEndingIso, dayMonth,
+         FREQUENCIES, NEEDS_DATE, freqLabel, occursOn, dowOf } from "../util.js";
 import Avatar from "../components/Avatar.jsx";
 import { SkeletonRows, SkeletonLines } from "../components/Skeleton.jsx";
 import RosterTimeline from "../components/RosterTimeline.jsx";
 import { PinIcon, PalmIcon, WarnIcon, EditIcon, PrintIcon, PlusIcon, ArrowRight } from "../components/Icons.jsx";
 
-const blankShift = { id: null, staff_id: "", day_of_week: 0, start_time: "08:00", end_time: "13:00", location_id: "", role_id: "" };
+const blankShift = {
+  id: null, staff_id: "", day_of_week: 0, start_time: "08:00", end_time: "13:00",
+  location_id: "", role_id: "", frequency: "weekly", start_date: "", end_date: "",
+};
 const hm = (t) => (t ? t.slice(0, 5) : "");
 // two [start,end) time ranges (HH:MM strings) overlap
 const overlaps = (aS, aE, bS, bE) => aS < bE && bS < aE;
+
+/**
+ * The one clash the database physically cannot store.
+ *
+ * shift_instances is UNIQUE (staff_id, shift_date, start_time) and the
+ * generator upserts with ignoreDuplicates, so two template shifts for the same
+ * person, same day, same start time do not error — the second is silently
+ * dropped and simply never appears on anyone's calendar. A roster that looks
+ * right in the editor and is missing a shift in real life is the worst outcome
+ * available, so this is a hard block rather than a warning.
+ */
+function duplicateStart(f, template) {
+  if (!f.staff_id) return null;
+  const dow = Number(f.day_of_week);
+  return (template ?? []).find(
+    (t) =>
+      t.staff_id === f.staff_id &&
+      t.id !== f.id &&
+      hm(t.start_time) === f.start_time &&
+      // only a real clash if both can fall on the same day; a one-off in
+      // August cannot collide with a weekly shift it never shares a date with
+      (f.frequency === "once" && t.frequency === "once"
+        ? t.start_date === f.start_date
+        : t.day_of_week === dow),
+  ) ?? null;
+}
 
 // Flag double-books and availability clashes for the shift being edited.
 function shiftWarnings(f, template, availability) {
@@ -35,29 +65,57 @@ function shiftWarnings(f, template, availability) {
 }
 
 // Shared add/edit sheet for a single fixed-roster shift.
-function ShiftEditor({ meta, template, availability, initial, onClose, onSaved, notify }) {
+function recurrenceSummary(f) {
+  const on = f.start_date ? fmtDate(f.start_date) : "a date you pick";
+  const until = f.end_date ? `, until ${fmtDate(f.end_date)}` : "";
+  switch (f.frequency) {
+    case "once": return `Happens once, on ${on}. It will not repeat.`;
+    case "daily": return `Every day${until}.`;
+    case "fortnightly": return `Every second ${DAY_NAMES[Number(f.day_of_week)]}, starting ${on}${until}.`;
+    case "monthly_date": return `The same date each month, starting ${on}${until}.`;
+    case "monthly_weekday": return `The same weekday each month (e.g. the 3rd ${DAY_NAMES[Number(f.day_of_week)]}), starting ${on}${until}.`;
+    default: return `Every ${DAY_NAMES[Number(f.day_of_week)]}${until}.`;
+  }
+}
+
+function ShiftEditor({ meta, template, availability, initial, weekStart, onClose, onSaved, notify }) {
   const [f, setF] = useState(initial);
   const [busy, setBusy] = useState(false);
   const isEdit = Boolean(f.id);
   const set = (patch) => setF((prev) => ({ ...prev, ...patch }));
-  const valid = f.staff_id && f.location_id && f.role_id && f.end_time > f.start_time;
+  const dupe = useMemo(() => duplicateStart(f, template), [f, template]);
+  const needsDate = NEEDS_DATE.includes(f.frequency);
+  const valid =
+    f.staff_id && f.location_id && f.role_id && f.end_time > f.start_time && !dupe &&
+    (!needsDate || Boolean(f.start_date)) &&
+    (!f.end_date || !f.start_date || f.end_date >= f.start_date);
   const dur = f.end_time > f.start_time ? hoursBetween(f.start_time, f.end_time) : 0;
   const warnings = useMemo(() => shiftWarnings(f, template ?? [], availability), [f, template, availability]);
 
   const save = () => {
     if (!f.staff_id || !f.location_id || !f.role_id) return notify("Pick staff, location and role.", "error");
     if (f.end_time <= f.start_time) return notify("End time must be after start time.", "error");
+    if (needsDate && !f.start_date) return notify("Pick a date for this repeat option.", "error");
+    if (dupe) {
+      return notify(
+        `They already start a shift at ${fmtTime(dupe.start_time)} that day — change the start time.`,
+        "error",
+      );
+    }
     setBusy(true);
     const payload = {
       staff_id: f.staff_id, day_of_week: Number(f.day_of_week),
       start_time: f.start_time, end_time: f.end_time,
       location_id: f.location_id, role_id: f.role_id,
+      frequency: f.frequency,
+      start_date: f.start_date || null,
+      end_date: f.end_date || null,
     };
     const req = f.id
       ? api("/admin/template", { method: "PUT", body: { ...payload, id: f.id } })
       : api("/admin/template", { method: "POST", body: payload });
     req
-      .then(() => { notify(f.id ? "Shift updated." : "Shift added to the roster.", "success"); onSaved(); })
+      .then(() => { notify(f.id ? "Shift updated." : "Shift added to the roster.", "success"); onSaved(payload); })
       .catch((e) => notify(e.message, "error"))
       .finally(() => setBusy(false));
   };
@@ -85,19 +143,57 @@ function ShiftEditor({ meta, template, availability, initial, onClose, onSaved, 
         <h2>{isEdit ? "Edit shift" : "Add shift"}</h2>
 
         <div className="editor-field">
-          <label>Staff member</label>
-          <select value={f.staff_id} onChange={(e) => set({ staff_id: e.target.value })}>
+          <label htmlFor="ed-staff">Staff member</label>
+          <select id="ed-staff" value={f.staff_id} onChange={(e) => set({ staff_id: e.target.value })}>
             <option value="">Choose staff…</option>
             {active.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
         </div>
 
         <div className="editor-field">
-          <label>Day of week</label>
-          <select value={f.day_of_week} onChange={(e) => set({ day_of_week: Number(e.target.value) })}>
-            {DAY_NAMES.map((d, i) => <option key={i} value={i}>{d}</option>)}
+          <label htmlFor="ed-freq">Repeats</label>
+          <select
+            id="ed-freq"
+            value={f.frequency}
+            onChange={(e) => {
+              const frequency = e.target.value;
+              // moving to a dated pattern needs an anchor; seed it with the
+              // selected week's matching day so nothing is ever half-filled
+              const seed = f.start_date || addDays(weekStart, Number(f.day_of_week));
+              set({ frequency, start_date: NEEDS_DATE.includes(frequency) ? seed : f.start_date });
+            }}
+          >
+            {FREQUENCIES.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
           </select>
         </div>
+
+        {(f.frequency === "weekly" || f.frequency === "fortnightly") && (
+          <div className="editor-field">
+            <label htmlFor="ed-dow">Day of week</label>
+            <select id="ed-dow" value={f.day_of_week} onChange={(e) => set({ day_of_week: Number(e.target.value) })}>
+              {DAY_NAMES.map((d, i) => <option key={i} value={i}>{d}</option>)}
+            </select>
+          </div>
+        )}
+
+        {NEEDS_DATE.includes(f.frequency) && (
+          <div className="editor-field">
+            <label htmlFor="ed-start">{f.frequency === "once" ? "Date" : "First date"}</label>
+            <input
+              id="ed-start" type="date" value={f.start_date}
+              onChange={(e) => set({ start_date: e.target.value, day_of_week: e.target.value ? dowOf(e.target.value) : f.day_of_week })}
+            />
+          </div>
+        )}
+
+        {f.frequency !== "once" && (
+          <div className="editor-field">
+            <label htmlFor="ed-end">Ends (optional)</label>
+            <input id="ed-end" type="date" value={f.end_date} onChange={(e) => set({ end_date: e.target.value })} />
+          </div>
+        )}
+
+        <p className="repeat-note">{recurrenceSummary(f)}</p>
 
         <div className="editor-field">
           <label>Time</label>
@@ -111,21 +207,29 @@ function ShiftEditor({ meta, template, availability, initial, onClose, onSaved, 
 
         <div className="editor-grid">
           <div className="editor-field">
-            <label>Location</label>
-            <select value={f.location_id} onChange={(e) => set({ location_id: e.target.value })}>
+            <label htmlFor="ed-loc">Location</label>
+            <select id="ed-loc" value={f.location_id} onChange={(e) => set({ location_id: e.target.value })}>
               <option value="">Choose…</option>
               {meta?.locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
             </select>
           </div>
           <div className="editor-field">
-            <label>Role</label>
-            <select value={f.role_id} onChange={(e) => set({ role_id: e.target.value })}>
+            <label htmlFor="ed-role">Role</label>
+            <select id="ed-role" value={f.role_id} onChange={(e) => set({ role_id: e.target.value })}>
               <option value="">Choose…</option>
               {meta?.roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
           </div>
         </div>
 
+        {dupe && (
+          <div className="editor-block" role="alert">
+            <strong><WarnIcon size={14} /> Two shifts can't start at the same time</strong>
+            {dupe.staff.name} already starts a shift at {fmtTime(dupe.start_time)} on {DAY_NAMES[Number(f.day_of_week)]}
+            {" "}(until {fmtTime(dupe.end_time)}). Only one of them would ever reach the roster, so shift the start
+            time by at least a minute.
+          </div>
+        )}
         {warnings.length > 0 && (
           <div className="editor-warn" role="alert">
             <strong><WarnIcon size={14} /> Heads up</strong>
@@ -158,7 +262,7 @@ export default function Admin({ me, notify, onLogout }) {
   const [template, setTemplate] = useState(null);
   const [availability, setAvailability] = useState([]);
   const [editing, setEditing] = useState(null); // shift editor payload, or null
-  const [staffForm, setStaffForm] = useState({ name: "", pin: "", contract_hours: 0 });
+  const [staffForm, setStaffForm] = useState({ name: "", pin: "", contract_hours: 0, email: "" });
   const [busy, setBusy] = useState(false);
   const [orgs, setOrgs] = useState(null); // platform-admin org directory
   const [orgForm, setOrgForm] = useState({ name: "", short_name: "", domain: "", adminName: "", adminPin: "" });
@@ -167,6 +271,9 @@ export default function Admin({ me, notify, onLogout }) {
   const [weekEnding, setWeekEnding] = useState(weekEndingIso()); // Sunday the roster is built to
   const [rosterView, setRosterView] = useState("timeline"); // "timeline" | "cards"
   const [copy, setCopy] = useState({ from: 0, to: 1 }); // copy-a-day source/target
+  // Building a week means adding many near-identical shifts, so carry the last
+  // location and role forward instead of asking for them every single time.
+  const [lastUsed, setLastUsed] = useState({ location_id: "", role_id: "" });
   const weekStart = addDays(weekEnding, -6); // Monday of the selected week
 
   const loadOrgs = () => {
@@ -247,13 +354,26 @@ export default function Admin({ me, notify, onLogout }) {
       .finally(() => { setBusy(false); load(); });
   };
 
-  const openNew = (dow = 0) => setEditing({ ...blankShift, day_of_week: dow });
+  const openNew = (dow = 0) =>
+    setEditing({
+      ...blankShift,
+      day_of_week: dow,
+      location_id: lastUsed.location_id || meta?.locations?.[0]?.id || "",
+      role_id: lastUsed.role_id || meta?.roles?.[0]?.id || "",
+    });
   const openEdit = (t) => setEditing({
     id: t.id, staff_id: t.staff_id, day_of_week: t.day_of_week,
     start_time: hm(t.start_time), end_time: hm(t.end_time),
     location_id: t.location_id, role_id: t.role_id,
+    frequency: t.frequency ?? "weekly",
+    start_date: t.start_date ?? "",
+    end_date: t.end_date ?? "",
   });
-  const onSaved = () => { setEditing(null); load(); };
+  const onSaved = (used) => {
+    if (used?.location_id) setLastUsed({ location_id: used.location_id, role_id: used.role_id });
+    setEditing(null);
+    load();
+  };
 
   const applyFromWeek = () => {
     const start = weekStart < todayIso() ? todayIso() : weekStart;
@@ -282,6 +402,34 @@ export default function Admin({ me, notify, onLogout }) {
       .catch((e) => notify(e.message, "error"));
   };
 
+  const setEmail = (s) => {
+    const input = prompt(`Email address for ${s.name} (blank to remove):`, s.email || "");
+    if (input === null) return;
+    api("/admin/staff", { method: "POST", body: { id: s.id, email: input.trim() } })
+      .then(() => { notify(input.trim() ? `${s.name} will now get roster emails.` : `Email removed for ${s.name}.`, "success"); load(); })
+      .catch((e) => notify(e.message, "error"));
+  };
+
+  const setRate = (r) => {
+    const input = prompt(`Hourly rate for ${r.name} ($/h):`, r.hourly_rate || "");
+    if (input === null || input.trim() === "") return;
+    const rate = Number(input);
+    if (!Number.isFinite(rate) || rate < 0) return notify("Enter a valid hourly rate.", "error");
+    api("/admin/roles", { method: "POST", body: { id: r.id, hourly_rate: rate } })
+      .then(() => { notify(`${r.name} is now $${rate}/h.`, "success"); load(); })
+      .catch((e) => notify(e.message, "error"));
+  };
+
+  const setHours = (s) => {
+    const input = prompt(`Contracted hours per week for ${s.name}:`, s.contract_hours);
+    if (input === null || input.trim() === "") return;
+    const hours = Number(input);
+    if (!Number.isFinite(hours) || hours < 0 || hours > 168) return notify("Enter a valid number of hours.", "error");
+    api("/admin/staff", { method: "POST", body: { id: s.id, contract_hours: hours } })
+      .then(() => { notify(`${s.name} is now contracted for ${hours}h.`, "success"); load(); })
+      .catch((e) => notify(e.message, "error"));
+  };
+
   const toggleActive = (s) => {
     api("/admin/staff", { method: "POST", body: { id: s.id, active: !s.active } })
       .then(load)
@@ -293,7 +441,7 @@ export default function Admin({ me, notify, onLogout }) {
     api("/admin/staff", { method: "POST", body: { ...staffForm, contract_hours: Number(staffForm.contract_hours) } })
       .then(() => {
         notify(`${staffForm.name} added.`, "success");
-        setStaffForm({ name: "", pin: "", contract_hours: 0 });
+        setStaffForm({ name: "", pin: "", contract_hours: 0, email: "" });
         load();
       })
       .catch((e) => notify(e.message, "error"));
@@ -312,6 +460,13 @@ export default function Admin({ me, notify, onLogout }) {
   );
   const activeStaff = meta?.staff.filter((s) => s.active) ?? [];
   const pendingTimeOff = (timeOff ?? []).filter((u) => u.status === "pending").length;
+
+  // estimated wage cost per week: template hours × the role's hourly rate
+  const rateOf = Object.fromEntries((meta?.roles ?? []).map((r) => [r.id, Number(r.hourly_rate) || 0]));
+  const anyRates = Object.values(rateOf).some((r) => r > 0);
+  const costPerWeek = (template ?? []).reduce(
+    (acc, t) => acc + hoursBetween(hm(t.start_time), hm(t.end_time)) * (rateOf[t.role_id] ?? 0), 0,
+  );
 
   // Admin is one long page by nature — six sections deep. These chips keep every
   // one of them a tap away instead of a scroll hunt.
@@ -360,6 +515,10 @@ export default function Admin({ me, notify, onLogout }) {
           <div className="v">{activeStaff.length || "–"}</div>
           <div className="l">Active staff</div>
         </div>
+        <div className="stat">
+          <div className="v">{anyRates ? `$${Math.round(costPerWeek).toLocaleString()}` : "–"}</div>
+          <div className="l">Est. cost / wk</div>
+        </div>
       </div>
 
       <nav className="sec-nav" aria-label="Admin sections">
@@ -397,7 +556,7 @@ export default function Admin({ me, notify, onLogout }) {
           <select value={copy.from} onChange={(e) => setCopy({ ...copy, from: e.target.value })} aria-label="Copy from day">
             {DAY_NAMES.map((d, i) => (
               <option key={i} value={i}>
-                {d} ({(template ?? []).filter((t) => t.day_of_week === i).length})
+                {d} ({(template ?? []).filter((t) => occursOn(t, addDays(weekStart, i))).length})
               </option>
             ))}
           </select>
@@ -405,7 +564,7 @@ export default function Admin({ me, notify, onLogout }) {
           <select value={copy.to} onChange={(e) => setCopy({ ...copy, to: e.target.value })} aria-label="Copy to day">
             {DAY_NAMES.map((d, i) => (
               <option key={i} value={i}>
-                {d} ({(template ?? []).filter((t) => t.day_of_week === i).length})
+                {d} ({(template ?? []).filter((t) => occursOn(t, addDays(weekStart, i))).length})
               </option>
             ))}
           </select>
@@ -450,7 +609,9 @@ export default function Admin({ me, notify, onLogout }) {
       {template !== null && rosterView === "cards" && (
         <div className="cards-grid">
           {DAY_NAMES.map((day, dow) => {
-            const rows = template.filter((t) => t.day_of_week === dow);
+            // by date, not weekday: a fortnightly or one-off shift belongs
+            // to some weeks only, and this view shows one specific week
+            const rows = template.filter((t) => occursOn(t, addDays(weekStart, dow)));
             return (
               <div className="card" key={dow}>
                 <div className="day-head-row">
@@ -512,6 +673,30 @@ export default function Admin({ me, notify, onLogout }) {
             </div>
           </div>
         ))}
+      </div>
+
+      <div className="card">
+        <p className="mini-label">Pay rates &amp; wage cost</p>
+        {meta?.roles.map((r) => (
+          <div className="list-row" key={r.id}>
+            <div className="grow">
+              <strong>{r.name}</strong>
+              <div className="sub">
+                {Number(r.hourly_rate) > 0 ? `$${r.hourly_rate}/h` : "No rate set"}
+                {Number(r.hourly_rate) > 0 &&
+                  ` · ~$${Math.round((template ?? [])
+                    .filter((t) => t.role_id === r.id)
+                    .reduce((a, t) => a + hoursBetween(hm(t.start_time), hm(t.end_time)), 0) * Number(r.hourly_rate)).toLocaleString()}/wk`}
+              </div>
+            </div>
+            <button className="btn small secondary" onClick={() => setRate(r)}>Rate</button>
+          </div>
+        ))}
+        <p className="sub" style={{ marginTop: 8 }}>
+          {anyRates
+            ? `Estimated roster cost: $${Math.round(costPerWeek).toLocaleString()}/week · $${Math.round(costPerWeek * 2).toLocaleString()}/fortnight (base rates, before penalties or super).`
+            : "Set an hourly rate on each role to see the estimated wage cost of the roster."}
+        </p>
       </div>
 
       {(() => {
@@ -591,8 +776,11 @@ export default function Admin({ me, notify, onLogout }) {
               {!s.active && <span className="badge cancelled" style={{ marginLeft: 6 }}>Inactive</span>}
               <div className="sub">
                 Rostered {weeklyHours(s.id)}h / contract {s.contract_hours}h
+                {" · "}{s.email ? s.email : "no email — won't get notifications"}
               </div>
             </div>
+            <button className="btn small secondary" onClick={() => setEmail(s)}>Email</button>
+            <button className="btn small secondary" onClick={() => setHours(s)}>Hours</button>
             <button className="btn small secondary" onClick={() => resetPin(s)}>PIN</button>
             {s.id !== me.id && (
               <button className="btn small secondary" onClick={() => toggleActive(s)}>
@@ -624,6 +812,14 @@ export default function Admin({ me, notify, onLogout }) {
               id="st-hours" type="number" placeholder="0"
               value={staffForm.contract_hours}
               onChange={(e) => setStaffForm({ ...staffForm, contract_hours: e.target.value })}
+            />
+          </div>
+          <div className="full">
+            <label htmlFor="st-email">Email (optional, for roster notifications)</label>
+            <input
+              id="st-email" type="email" placeholder="name@example.com"
+              value={staffForm.email}
+              onChange={(e) => setStaffForm({ ...staffForm, email: e.target.value })}
             />
           </div>
           <div className="full">
@@ -696,7 +892,9 @@ export default function Admin({ me, notify, onLogout }) {
         <div className="print-roster">
           <h1>The Mood &amp; Mind Centre — Weekly Roster</h1>
           {DAY_NAMES.map((day, dow) => {
-            const rows = template.filter((t) => t.day_of_week === dow);
+            // by date, not weekday: a fortnightly or one-off shift belongs
+            // to some weeks only, and this view shows one specific week
+            const rows = template.filter((t) => occursOn(t, addDays(weekStart, dow)));
             if (rows.length === 0) return null;
             return (
               <div className="print-day" key={dow}>
@@ -725,6 +923,7 @@ export default function Admin({ me, notify, onLogout }) {
           template={template}
           availability={availability}
           initial={editing}
+          weekStart={weekStart}
           notify={notify}
           onClose={() => setEditing(null)}
           onSaved={onSaved}

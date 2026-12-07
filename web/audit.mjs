@@ -133,6 +133,12 @@ async function handle(route) {
     state.unavailability = state.unavailability.filter((u) => u.id !== url.searchParams.get("id"));
     return reply({ ok: true });
   }
+  if (p === "/calendar-token" && method === "GET")
+    return reply({ token: "11111111-2222-3333-4444-555555555555" });
+  if (p === "/calendar-token/reset" && method === "POST") {
+    state.calendarToken = "99999999-8888-7777-6666-555555555555";
+    return reply({ token: state.calendarToken });
+  }
   if (p === "/meta") return reply({
     locations: [{ id: "l1", name: "Hope Island" }, { id: "l2", name: "Upper Coomera" }],
     roles: [{ id: "r1", name: "Centre Admin" }, { id: "r2", name: "Mood Admin" }],
@@ -210,7 +216,7 @@ check("offer created via calendar", state.offers.some((o) => o.shift_instance_id
 // 3. month navigation
 await page.getByLabel("Next month").click();
 await page.waitForTimeout(400);
-await page.getByRole("button", { name: "Today" }).click();
+await page.getByRole("button", { name: "Today", exact: true }).click();
 await page.waitForTimeout(400);
 
 // 4. offers: accept Debbie's open offer, then approve it (we're admin)
@@ -249,12 +255,29 @@ check("availability saved (Sat on)", state.availability.find((a) => a.day_of_wee
 await page.locator('input[type="date"]').first().fill(tmrIso);
 await page.locator('input[type="date"]').nth(1).fill(tmrIso);
 await page.getByLabel("Reason (optional)").fill("dentist");
-await page.getByRole("button", { name: "Add time off" }).click();
+await page.getByRole("button", { name: "Request time off" }).click();
 await page.waitForTimeout(500);
 check("time off added", state.unavailability.filter((u) => u.staff_id === "s3").length === 1);
+check(
+  "an admin's own time off still waits for review",
+  state.unavailability.find((u) => u.staff_id === "s3")?.status === "pending",
+);
 await page.getByRole("button", { name: "Remove" }).first().click();
 await page.waitForTimeout(400);
 check("time off removed", state.unavailability.filter((u) => u.staff_id === "s3").length === 0);
+
+// 8b. calendar subscription feed is offered on the availability page
+check("calendar sync card is shown", await page.locator(".sync-url input").isVisible());
+check(
+  "feed link carries the private token",
+  (await page.locator(".sync-url input").inputValue()).includes(
+    "/calendar.ics?token=11111111-2222-3333-4444-555555555555",
+  ),
+);
+check(
+  "refresh-timing caveat is stated, not buried",
+  await page.locator(".sync-note").isVisible(),
+);
 
 // 9. admin: add a shift via the editor modal
 await page.getByRole("button", { name: "Admin" }).click();
@@ -264,16 +287,21 @@ await page.waitForTimeout(300);
 const modal = page.locator(".modal");
 check("editor opens on add", await page.getByRole("heading", { name: "Add shift" }).isVisible());
 check("add is disabled until valid", await modal.getByRole("button", { name: "Add shift", exact: true }).isDisabled());
-await modal.locator("select").nth(0).selectOption({ label: "Momo Segawa" });
-await modal.locator("select").nth(1).selectOption({ label: "Tuesday" });
-await modal.locator("select").nth(2).selectOption({ label: "Upper Coomera" });
-await modal.locator("select").nth(3).selectOption({ label: "Centre Admin" });
+await modal.getByLabel("Staff member").selectOption({ label: "Momo Segawa" });
+await modal.getByLabel("Day of week").selectOption({ label: "Tuesday" });
+await modal.getByLabel("Location").selectOption({ label: "Upper Coomera" });
+await modal.getByLabel("Role").selectOption({ label: "Centre Admin" });
 await modal.getByRole("button", { name: "Add shift", exact: true }).click();
 await page.waitForTimeout(500);
 check("template shift added", state.template.length === 2 && state.template[1].staff_id === "s6");
 
 // 9b. admin: edit an existing shift's time via the editor (PUT)
 check("roster timeline is the default view", await page.locator(".tl-wrap").isVisible());
+// The timeline opens on today, so pick a day the mock roster actually has
+// shifts on — otherwise this assertion passes or fails depending on the
+// weekday the suite happens to run.
+await page.locator(".tl-days button").nth(state.template[0].day_of_week).click();
+await page.waitForTimeout(350);
 check("timeline draws a bar per shift", (await page.locator(".tl-bar").count()) > 0);
 await page.getByRole("button", { name: "By day" }).click();
 await page.waitForTimeout(300);
@@ -299,11 +327,35 @@ check(
   state.template.filter((t) => t.day_of_week === dstDow).length === dstBefore + srcCount,
 );
 
+// 9b-iii. a same-start duplicate is blocked, not silently swallowed by the
+// UNIQUE (staff_id, shift_date, start_time) constraint on shift_instances
+await page.getByRole("button", { name: "New shift" }).click();
+await page.waitForTimeout(300);
+{
+  const dup = state.template[0];
+  await modal.getByLabel("Staff member").selectOption({ label: byId[dup.staff_id].name });
+  await modal.getByLabel("Day of week").selectOption({ index: dup.day_of_week });
+  await modal.locator('input[type="time"]').nth(0).fill(dup.start_time.slice(0, 5));
+  await modal.locator('input[type="time"]').nth(1).fill("23:30");
+  await modal.getByLabel("Location").selectOption({ label: "Upper Coomera" });
+  await modal.getByLabel("Role").selectOption({ label: "Centre Admin" });
+  await page.waitForTimeout(250);
+  check("duplicate start time is blocked", await modal.locator(".editor-block").isVisible());
+  check("save is disabled on duplicate start",
+    await modal.getByRole("button", { name: "Add shift", exact: true }).isDisabled());
+  await modal.locator('input[type="time"]').nth(0).fill("21:45");
+  await page.waitForTimeout(250);
+  check("changing the start time clears the block",
+    (await modal.locator(".editor-block").count()) === 0);
+  await modal.getByRole("button", { name: "Cancel" }).click();
+  await page.waitForTimeout(200);
+}
+
 // 9c. editor flags an availability clash (Cass available 08:00–19:00 Mon)
 await page.getByRole("button", { name: "New shift" }).click();
 await page.waitForTimeout(300);
-await modal.locator("select").nth(0).selectOption({ label: "Cass Reid" });
-await modal.locator("select").nth(1).selectOption({ label: "Monday" });
+await modal.getByLabel("Staff member").selectOption({ label: "Cass Reid" });
+await modal.getByLabel("Day of week").selectOption({ label: "Monday" });
 await modal.locator('input[type="time"]').nth(0).fill("20:00");
 await modal.locator('input[type="time"]').nth(1).fill("21:00");
 await page.waitForTimeout(200);
@@ -362,8 +414,8 @@ check("change PIN round-trips", state.changedPin === "5678");
 // 11. away chip: Debbie has time off today; her shift should be flagged
 state.unavailability.push({ id: "u9", staff_id: "s4", start_date: todayIso, end_date: todayIso, note: "sick", status: "approved" });
 state.shifts.find((s) => s.id === "sh2").staff_id = "s4"; // restore Debbie on today's shift
-await page.getByRole("button", { name: "Today" }).click();
-await page.getByRole("button", { name: "Everyone" }).click();
+await page.getByRole("button", { name: "Today", exact: true }).click();
+await page.getByRole("button", { name: "Team roster" }).click();
 await page.waitForTimeout(600);
 check("away shift flagged as needing cover", await page.getByText("Away — needs cover").first().isVisible());
 
